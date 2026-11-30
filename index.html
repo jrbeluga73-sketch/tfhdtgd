@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VoxelCraft — 3D Minecraft-style sandbox</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:"Courier New",ui-monospace,monospace;user-select:none;-webkit-user-select:none}
+#gl{display:block;width:100vw;height:100vh;cursor:crosshair;outline:none}
+#crosshair{position:fixed;left:50%;top:50%;width:22px;height:22px;transform:translate(-50%,-50%);pointer-events:none;mix-blend-mode:difference}
+#crosshair:before,#crosshair:after{content:"";position:absolute;background:#fff}
+#crosshair:before{left:10px;top:0;width:2px;height:22px}
+#crosshair:after{top:10px;left:0;height:2px;width:22px}
+#tint{position:fixed;inset:0;background:rgba(20,60,190,.35);pointer-events:none;display:none}
+#hotbar{position:fixed;left:50%;bottom:10px;transform:translateX(-50%);display:flex;gap:2px;padding:3px;background:rgba(0,0,0,.5);border:2px solid #1a1a1a;pointer-events:none}
+.slot{position:relative;width:50px;height:50px;border:2px solid #8b8b8b;background:rgba(80,80,80,.55)}
+.slot.sel{border:3px solid #fff;outline:2px solid #000}
+.slot canvas{position:absolute;left:50%;top:50%;width:40px;height:40px;transform:translate(-50%,-50%);image-rendering:pixelated}
+.slot span{position:absolute;left:3px;top:1px;font-size:11px;color:#ddd;text-shadow:1px 1px #000}
+#toast{position:fixed;left:50%;bottom:78px;transform:translateX(-50%);color:#fff;font-size:16px;text-shadow:2px 2px #000;opacity:0;transition:opacity .3s;pointer-events:none;white-space:nowrap}
+#debug{position:fixed;left:8px;top:8px;color:#fff;font-size:13px;line-height:1.35;text-shadow:1px 1px #000;white-space:pre;pointer-events:none;background:rgba(0,0,0,.28);padding:4px 7px}
+#overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(10,14,24,.55);backdrop-filter:blur(2px)}
+.panel{width:min(560px,92vw);max-height:96vh;overflow:auto;background:rgba(20,20,20,.84);border:3px solid #555;box-shadow:0 0 0 3px #111;padding:22px 26px;color:#eee;text-align:center}
+.panel h1{margin:0 0 4px;font-size:44px;letter-spacing:3px;color:#f6f6f6;text-shadow:4px 4px #3a3a3a}
+.panel .sub{margin:0 0 16px;color:#aaa;font-size:13px}
+.btn{display:block;width:100%;margin:8px 0;padding:11px;font:inherit;font-size:17px;color:#fff;background:#6d6d6d;border:3px solid #000;box-shadow:inset -3px -3px #4a4a4a,inset 3px 3px #a5a5a5;cursor:pointer;text-shadow:2px 2px #333}
+.btn:hover{background:#7b86c4;box-shadow:inset -3px -3px #4f5a96,inset 3px 3px #aab3e6}
+.btn:disabled{opacity:.6;cursor:wait}
+.controls{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;margin-top:14px;text-align:left;font-size:13px;color:#ccc}
+.controls b{color:#ffe36e;font-weight:normal;white-space:nowrap}
+#msg{min-height:18px;color:#ff9f6e;font-size:13px;margin-top:8px}
+</style>
+</head>
+<body>
+<canvas id="gl" tabindex="0"></canvas>
+<div id="tint"></div>
+<div id="crosshair"></div>
+<div id="debug"></div>
+<div id="toast"></div>
+<div id="hotbar"></div>
+<div id="overlay"><div class="panel">
+  <h1>VOXELCRAFT</h1>
+  <p class="sub">A Minecraft-style 3D sandbox in one HTML file. No libraries.</p>
+  <button class="btn" id="play" disabled>Generating world…</button>
+  <button class="btn" id="newWorld">New world</button>
+  <div class="controls">
+    <b>W A S D</b><span>Move</span>
+    <b>Mouse</b><span>Look around</span>
+    <b>Space</b><span>Jump / swim up / fly up</span>
+    <b>Shift</b><span>Sprint (fly down while flying)</span>
+    <b>F</b><span>Toggle flying</span>
+    <b>Left click</b><span>Break block (hold to keep breaking)</span>
+    <b>Right click</b><span>Place block</span>
+    <b>Middle click</b><span>Pick the block you are looking at</span>
+    <b>1–9 / Wheel</b><span>Choose block</span>
+    <b>F3</b><span>Toggle debug info</span>
+    <b>Esc</b><span>Pause</span>
+  </div>
+  <div id="msg"></div>
+</div></div>
+<script>
+(() => {
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $('gl'), playBtn = $('play'), msgEl = $('msg'), overlay = $('overlay');
+const toastEl = $('toast'), debugEl = $('debug'), hotbarEl = $('hotbar'), tintEl = $('tint');
+const gl = canvas.getContext('webgl', {antialias:false, alpha:false}) || canvas.getContext('experimental-webgl');
+if (!gl) { playBtn.textContent = 'WebGL is not available'; msgEl.textContent = 'This game needs WebGL. Try a current version of Chrome, Firefox, Edge or Safari.'; return; }
+
+// ---------------------------------------------------------------- constants & blocks
+const CS = 16, H = 96, SEA = 30, RD = 6;           // chunk size, world height, sea level, render distance (chunks)
+const AIR=0, GRASS=1, DIRT=2, STONE=3, SAND=4, LOG=5, LEAVES=6, WATER=7, PLANKS=8,
+      COBBLE=9, GLASS=10, BRICK=11, SNOW=12, BEDROCK=13, COAL=14, IRON=15;
+const BLOCKS = [];
+function def(id, name, top, side, bottom, opts) { BLOCKS[id] = Object.assign({name, top, side, bottom, opaque:true, solid:true}, opts || {}); }
+def(AIR,'Air',0,0,0,{opaque:false,solid:false});
+def(GRASS,'Grass Block',0,1,2);
+def(DIRT,'Dirt',2,2,2);
+def(STONE,'Stone',3,3,3);
+def(SAND,'Sand',4,4,4);
+def(LOG,'Oak Log',6,5,6);
+def(LEAVES,'Oak Leaves',7,7,7,{opaque:false});
+def(WATER,'Water',8,8,8,{opaque:false,solid:false});
+def(PLANKS,'Oak Planks',9,9,9);
+def(COBBLE,'Cobblestone',10,10,10);
+def(GLASS,'Glass',11,11,11,{opaque:false});
+def(BRICK,'Bricks',12,12,12);
+def(SNOW,'Snowy Grass',13,14,2);
+def(BEDROCK,'Bedrock',15,15,15);
+def(COAL,'Coal Ore',16,16,16);
+def(IRON,'Iron Ore',17,17,17);
+const OPAQUE = new Uint8Array(256), SOLID = new Uint8Array(256);
+BLOCKS.forEach((b, i) => { OPAQUE[i] = b.opaque ? 1 : 0; SOLID[i] = b.solid ? 1 : 0; });
+
+// ---------------------------------------------------------------- save data
+const SAVE_KEY = 'voxelcraft-save-v1';
+let store = null;
+try { store = window.localStorage; store.getItem(SAVE_KEY); } catch (e) { store = null; }
+let save = null;
+try { save = store && JSON.parse(store.getItem(SAVE_KEY)); } catch (e) { save = null; }
+if (!save || typeof save.seed !== 'number') save = {seed: (Math.random() * 2147483647) | 0, edits: {}, player: null, slot: 0, hot: null};
+if (!save.edits) save.edits = {};
+let saveDirty = false, skipSave = false;
+
+// ---------------------------------------------------------------- random, hash, noise
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const SEED = save.seed;
+function hash3(x, y, z, s) {
+  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 1274126177) ^ Math.imul(s + SEED, 1442695041);
+  h = Math.imul(h ^ (h >>> 15), 2246822519); h = Math.imul(h ^ (h >>> 13), 3266489917); h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+function makeSimplex(seed) {
+  const rnd = mulberry32(seed), p = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) p[i] = i;
+  for (let i = 255; i > 0; i--) { const j = (rnd() * (i + 1)) | 0; const t = p[i]; p[i] = p[j]; p[j] = t; }
+  const perm = new Uint8Array(512), pm12 = new Uint8Array(512);
+  for (let i = 0; i < 512; i++) { perm[i] = p[i & 255]; pm12[i] = perm[i] % 12; }
+  const g = [1,1,0,-1,1,0,1,-1,0,-1,-1,0,1,0,1,-1,0,1,1,0,-1,-1,0,-1,0,1,1,0,-1,1,0,1,-1,0,-1,-1];
+  const F2 = 0.5 * (Math.sqrt(3) - 1), G2 = (3 - Math.sqrt(3)) / 6;
+  return function (xin, yin) {
+    let n0 = 0, n1 = 0, n2 = 0;
+    const s = (xin + yin) * F2, i = Math.floor(xin + s), j = Math.floor(yin + s);
+    const t = (i + j) * G2, x0 = xin - (i - t), y0 = yin - (j - t);
+    const i1 = x0 > y0 ? 1 : 0, j1 = x0 > y0 ? 0 : 1;
+    const x1 = x0 - i1 + G2, y1 = y0 - j1 + G2, x2 = x0 - 1 + 2 * G2, y2 = y0 - 1 + 2 * G2;
+    const ii = i & 255, jj = j & 255;
+    let t0 = 0.5 - x0 * x0 - y0 * y0;
+    if (t0 > 0) { const gi = pm12[ii + perm[jj]] * 3; t0 *= t0; n0 = t0 * t0 * (g[gi] * x0 + g[gi + 1] * y0); }
+    let t1 = 0.5 - x1 * x1 - y1 * y1;
+    if (t1 > 0) { const gi = pm12[ii + i1 + perm[jj + j1]] * 3; t1 *= t1; n1 = t1 * t1 * (g[gi] * x1 + g[gi + 1] * y1); }
+    let t2 = 0.5 - x2 * x2 - y2 * y2;
+    if (t2 > 0) { const gi = pm12[ii + 1 + perm[jj + 1]] * 3; t2 *= t2; n2 = t2 * t2 * (g[gi] * x2 + g[gi + 1] * y2); }
+    return 70 * (n0 + n1 + n2);
+  };
+}
+const nCont = makeSimplex(SEED), nDet = makeSimplex(SEED + 1), nMount = makeSimplex(SEED + 2), nForest = makeSimplex(SEED + 3);
+function fbm(n, x, z, oct) { let s = 0, a = 1, f = 1, t = 0; for (let i = 0; i < oct; i++) { s += a * n(x * f, z * f); t += a; a *= 0.5; f *= 2; } return s / t; }
+function terrainHeight(x, z) {
+  const c = fbm(nCont, x / 240, z / 240, 4);
+  const d = fbm(nDet, x / 50, z / 50, 3);
+  const m = fbm(nMount, x / 350, z / 350, 4);
+  let h = SEA + 3 + c * 18 + d * 4;
+  let mm = (m - 0.05) / 0.4;
+  if (mm > 0) { mm = Math.min(1, mm); h += mm * mm * (40 + d * 12); }
+  return Math.max(3, Math.min(H - 14, Math.floor(h)));
+}
+
+// ---------------------------------------------------------------- world / chunks
+const chunks = new Map();
+const ckey = (cx, cz) => cx + ',' + cz;
+const LAYER = CS * CS;
+function genChunk(cx, cz) {
+  const data = new Uint8Array(LAYER * H);
+  const hs = new Int16Array(400);
+  const x0 = cx * CS, z0 = cz * CS;
+  for (let dz = -2; dz < 18; dz++) for (let dx = -2; dx < 18; dx++) hs[(dx + 2) + (dz + 2) * 20] = terrainHeight(x0 + dx, z0 + dz);
+  let maxY = SEA;
+  for (let z = 0; z < CS; z++) for (let x = 0; x < CS; x++) {
+    const wx = x0 + x, wz = z0 + z, h = hs[(x + 2) + (z + 2) * 20];
+    let top, fill;
+    if (h <= SEA + 1) { top = SAND; fill = SAND; }
+    else if (h >= 72) { top = SNOW; fill = DIRT; }
+    else if (h >= 64 && hash3(wx, 1, wz, 6) < (h - 60) / 14) { top = STONE; fill = STONE; }
+    else { top = GRASS; fill = DIRT; }
+    const colTop = Math.max(h, SEA);
+    if (colTop > maxY) maxY = colTop;
+    let i = x + z * CS;
+    for (let y = 0; y <= colTop; y++, i += LAYER) {
+      let b;
+      if (y === 0) b = BEDROCK;
+      else if (y < h - 3) {
+        if (y <= 2 && hash3(wx, y, wz, 2) < 0.45) b = BEDROCK;
+        else { const r = hash3(wx, y, wz, 3); b = r < 0.010 ? COAL : (r < 0.016 && y < 44) ? IRON : STONE; }
+      }
+      else if (y < h) b = fill;
+      else if (y === h) b = top;
+      else b = WATER;
+      data[i] = b;
+    }
+  }
+  // trees (looked up in a 2-block margin so trees crossing chunk borders are complete)
+  const put = (lx, y, lz, b, onlyAir) => {
+    if (lx < 0 || lx >= CS || lz < 0 || lz >= CS || y < 0 || y >= H) return;
+    const i = lx + lz * CS + y * LAYER;
+    if (onlyAir && data[i] !== AIR) return;
+    data[i] = b; if (y > maxY) maxY = y;
+  };
+  for (let dz = -2; dz < 18; dz++) for (let dx = -2; dx < 18; dx++) {
+    const wx = x0 + dx, wz = z0 + dz, h = hs[(dx + 2) + (dz + 2) * 20];
+    if (h <= SEA + 1 || h >= 64) continue;
+    const fd = fbm(nForest, wx / 180, wz / 180, 2);
+    if (hash3(wx, 7, wz, 8) >= 0.002 + Math.max(0, fd) * 0.05) continue;
+    const th = 4 + Math.floor(hash3(wx, 8, wz, 9) * 3);
+    put(dx, h, dz, DIRT, false);
+    for (let y = h + 1; y <= h + th; y++) put(dx, y, dz, LOG, false);
+    for (let ly = h + th - 2; ly <= h + th + 1; ly++) {
+      const r = ly <= h + th - 1 ? 2 : 1;
+      for (let oz = -r; oz <= r; oz++) for (let ox = -r; ox <= r; ox++) {
+        if (ox === 0 && oz === 0 && ly <= h + th) continue;
+        if (Math.abs(ox) === r && Math.abs(oz) === r && (ly === h + th + 1 || hash3(wx + ox, ly, wz + oz, 10) < 0.5)) continue;
+        put(dx + ox, ly, dz + oz, LEAVES, true);
+      }
+    }
+  }
+  // player edits saved for this chunk
+  const ed = save.edits[ckey(cx, cz)];
+  if (ed) for (const k in ed) { const i = +k; data[i] = ed[k]; const y = (i / LAYER) | 0; if (ed[k] && y > maxY) maxY = y; }
+  const ch = {cx, cz, data, maxY, dirty: true, vbo: null, count: 0, wvbo: null, wcount: 0};
+  chunks.set(ckey(cx, cz), ch);
+  return ch;
+}
+function getBlock(x, y, z) {
+  if (y < 0) return BEDROCK;
+  if (y >= H) return AIR;
+  const ch = chunks.get(ckey(x >> 4, z >> 4));
+  return ch ? ch.data[(x & 15) + (z & 15) * CS + y * LAYER] : AIR;
+}
+function neighborsReady(cx, cz) {
+  for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) if (!chunks.has(ckey(cx + dx, cz + dz))) return false;
+  return true;
+}
+function setBlock(x, y, z, b) {
+  if (y < 0 || y >= H) return;
+  const cx = x >> 4, cz = z >> 4, k = ckey(cx, cz), ch = chunks.get(k);
+  if (!ch) return;
+  const lx = x & 15, lz = z & 15, i = lx + lz * CS + y * LAYER;
+  ch.data[i] = b;
+  if (b && y > ch.maxY) ch.maxY = y;
+  (save.edits[k] || (save.edits[k] = {}))[i] = b;
+  saveDirty = true;
+  const ex = lx === 0 ? -1 : lx === 15 ? 1 : 0, ez = lz === 0 ? -1 : lz === 15 ? 1 : 0;
+  const todo = [[cx, cz]];
+  if (ex) todo.push([cx + ex, cz]);
+  if (ez) todo.push([cx, cz + ez]);
+  if (ex && ez) todo.push([cx + ex, cz + ez]);
+  for (const [a, c] of todo) { const n = chunks.get(ckey(a, c)); if (n && (!n.dirty || n === ch) && neighborsReady(a, c)) buildMesh(n); }
+}
+
+// ---------------------------------------------------------------- texture atlas (procedural 16x16 pixel art)
+const TS = 16 / 128;
+const atlas = document.createElement('canvas'); atlas.width = atlas.height = 128;
+(function paint() {
+  const ctx = atlas.getContext('2d'), img = ctx.createImageData(128, 128), D = img.data, R = mulberry32(1337);
+  const cl = v => v < 0 ? 0 : v > 255 ? 255 : v | 0;
+  const mulc = (c, f) => [c[0] * f, c[1] * f, c[2] * f];
+  function px(t, x, y, c, a) { const i = ((((t >> 3) * 16 + y) * 128) + (t & 7) * 16 + x) * 4; D[i] = cl(c[0]); D[i + 1] = cl(c[1]); D[i + 2] = cl(c[2]); D[i + 3] = a === undefined ? 255 : a; }
+  function noise(t, c, amt) { for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) px(t, x, y, mulc(c, 1 + (R() - 0.5) * amt)); }
+  const DIRTC = [134, 96, 67], GRASSC = [96, 160, 56], STONEC = [128, 128, 128], SNOWC = [240, 246, 250];
+  function dirt(t) { for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const r = R(); px(t, x, y, r < 0.08 ? mulc(DIRTC, 0.7) : r < 0.14 ? [150, 120, 90] : mulc(DIRTC, 1 + (R() - 0.5) * 0.3)); } }
+  function topLayer(t, c, amt) { for (let x = 0; x < 16; x++) { const d = 3 + (R() < 0.5 ? 1 : 0) + (R() < 0.25 ? 1 : 0); for (let y = 0; y < d; y++) px(t, x, y, mulc(c, 1 + (R() - 0.5) * amt)); } }
+  function stone(t) { noise(t, STONEC, 0.22); for (let i = 0; i < 7; i++) { const x = (R() * 14) | 0, y = (R() * 16) | 0, l = 2 + ((R() * 3) | 0); for (let k = 0; k < l && x + k < 16; k++) px(t, x + k, y, mulc(STONEC, 0.78)); } }
+  function ore(t, c) { stone(t); for (let i = 0; i < 5; i++) { const cx = (1 + R() * 13) | 0, cy = (1 + R() * 13) | 0; for (let k = 0; k < 5; k++) px(t, cx + ((R() * 3) | 0) - 1, cy + ((R() * 3) | 0) - 1, mulc(c, 0.85 + R() * 0.3)); } }
+  noise(0, GRASSC, 0.35);                                  // grass top
+  dirt(1); topLayer(1, GRASSC, 0.35);                      // grass side
+  dirt(2);                                                 // dirt
+  stone(3);                                                // stone
+  noise(4, [219, 207, 142], 0.14);                         // sand
+  for (let x = 0; x < 16; x++) { const f = 0.8 + R() * 0.35; for (let y = 0; y < 16; y++) px(5, x, y, mulc([104, 80, 48], f * (1 + (R() - 0.5) * 0.15))); } // log side
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {   // log top
+    const d = Math.max(Math.abs(x - 7.5), Math.abs(y - 7.5));
+    const c = d > 6.5 ? mulc([104, 80, 48], 0.9 + R() * 0.2) : ((Math.floor(d) & 1) ? [176, 140, 88] : [154, 120, 72]);
+    px(6, x, y, mulc(c, 1 + (R() - 0.5) * 0.1));
+  }
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { if (R() < 0.2) px(7, x, y, [0, 0, 0], 0); else px(7, x, y, mulc([58, 128, 36], 0.7 + R() * 0.55)); } // leaves
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) px(8, x, y, mulc([44, 92, 210], 1 + (R() - 0.5) * 0.18 + (((x + y * 3) % 11 === 0) ? 0.18 : 0))); // water
+  for (let y = 0; y < 16; y++) { const row = y >> 2, rf = 0.92 + ((row * 37) % 5) * 0.03;  // planks
+    for (let x = 0; x < 16; x++) { const seam = x === ((row * 5 + 3) & 15); px(9, x, y, (y % 4 === 3 || seam) ? [112, 84, 50] : mulc([178, 140, 88], rf * (1 + (R() - 0.5) * 0.12))); } }
+  { const pts = []; for (let i = 0; i < 9; i++) pts.push([R() * 16, R() * 16, 0.8 + R() * 0.35]);   // cobblestone (voronoi)
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+      let d1 = 1e9, d2 = 1e9, s = 1;
+      for (const p of pts) for (let oy = -16; oy <= 16; oy += 16) for (let ox = -16; ox <= 16; ox += 16) {
+        const d = Math.hypot(x + 0.5 - p[0] - ox, y + 0.5 - p[1] - oy);
+        if (d < d1) { d2 = d1; d1 = d; s = p[2]; } else if (d < d2) d2 = d;
+      }
+      px(10, x, y, d2 - d1 < 1.1 ? mulc([70, 70, 70], 1 + (R() - 0.5) * 0.2) : mulc([132, 132, 132], s * (1 + (R() - 0.5) * 0.15) * (d1 < 1.5 ? 1.12 : 1)));
+    } }
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {   // glass
+    const edge = x === 0 || y === 0 || x === 15 || y === 15;
+    const streak = ((x + y === 7 || x + y === 8) && x > 1 && x < 8) || (x + y === 20 && x > 9 && x < 14);
+    if (edge) px(11, x, y, [205, 230, 240]); else if (streak) px(11, x, y, [240, 250, 255]); else px(11, x, y, [0, 0, 0], 0);
+  }
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {   // bricks
+    const row = y >> 2, mortar = y % 4 === 3 || ((x + (row & 1) * 4) % 8 === 7);
+    px(12, x, y, mortar ? mulc([175, 170, 160], 1 + (R() - 0.5) * 0.1) : mulc([152, 72, 56], 1 + (R() - 0.5) * 0.22));
+  }
+  noise(13, SNOWC, 0.08);                                  // snow top
+  dirt(14); topLayer(14, SNOWC, 0.08);                     // snowy side
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) { const r = R(); px(15, x, y, r < 0.33 ? [38, 38, 38] : r < 0.66 ? [86, 86, 86] : [128, 128, 128]); } // bedrock
+  ore(16, [34, 34, 34]);                                   // coal
+  ore(17, [214, 170, 140]);                                // iron
+  ctx.putImageData(img, 0, 0);
+})();
+
+// ---------------------------------------------------------------- WebGL setup
+function program(vs, fs, attrs) {
+  const p = gl.createProgram();
+  for (const [src, type] of [[vs, gl.VERTEX_SHADER], [fs, gl.FRAGMENT_SHADER]]) {
+    const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
+  return {p, u};
+}
+const MAIN = program(
+`attribute vec3 aPos; attribute vec2 aUV; attribute float aLight;
+uniform mat4 uMVP; uniform vec3 uCam;
+varying vec2 vUV; varying float vLight; varying float vDist;
+void main(){ vUV=aUV; vLight=aLight; vDist=length(aPos-uCam); gl_Position=uMVP*vec4(aPos,1.0); }`,
+`#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D uTex; uniform vec3 uFogColor; uniform vec2 uFog; uniform float uMode;
+varying vec2 vUV; varying float vLight; varying float vDist;
+void main(){
+  vec4 c=texture2D(uTex,vUV);
+  float a=1.0;
+  if(uMode<0.5){ if(c.a<0.5) discard; } else { a=0.74; }
+  vec3 col=c.rgb*vLight;
+  float f=clamp((vDist-uFog.x)/(uFog.y-uFog.x),0.0,1.0);
+  gl_FragColor=vec4(mix(col,uFogColor,f),a);
+}`, ['aPos', 'aUV', 'aLight']);
+const LINE = program(
+`attribute vec3 aPos; uniform mat4 uMVP; uniform vec3 uOff; void main(){ gl_Position=uMVP*vec4(aPos+uOff,1.0); }`,
+`precision mediump float; uniform vec4 uColor; void main(){ gl_FragColor=uColor; }`, ['aPos']);
+
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+const lineBuf = gl.createBuffer();
+{ const e = 0.003, lo = -e, hi = 1 + e, v = [];
+  const P8 = [[lo,lo,lo],[hi,lo,lo],[hi,lo,hi],[lo,lo,hi],[lo,hi,lo],[hi,hi,lo],[hi,hi,hi],[lo,hi,hi]];
+  for (const [a, b] of [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]]) v.push(...P8[a], ...P8[b]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW); }
+
+// ---------------------------------------------------------------- meshing (face culling + ambient occlusion)
+const PW = CS + 2, PA = PW * PW;
+const pad = new Uint8Array(PA * (H + 2));
+const PD = (dx, dy, dz) => dx + dz * PW + dy * PA;
+const FACES = [
+  {n:[1,0,0],  c:[[1,0,1],[1,0,0],[1,1,0],[1,1,1]], s:0.80},
+  {n:[-1,0,0], c:[[0,0,0],[0,0,1],[0,1,1],[0,1,0]], s:0.80},
+  {n:[0,1,0],  c:[[0,1,1],[1,1,1],[1,1,0],[0,1,0]], s:1.00},
+  {n:[0,-1,0], c:[[0,0,0],[1,0,0],[1,0,1],[0,0,1]], s:0.55},
+  {n:[0,0,1],  c:[[0,0,1],[1,0,1],[1,1,1],[0,1,1]], s:0.68},
+  {n:[0,0,-1], c:[[1,0,0],[0,0,0],[0,1,0],[1,1,0]], s:0.68},
+];
+for (const F of FACES) {
+  F.d = PD(F.n[0], F.n[1], F.n[2]);
+  const na = F.n.findIndex(v => v !== 0), ax = [0, 1, 2].filter(a => a !== na);
+  F.ao = F.c.map(c => {
+    const o1 = F.n.slice(), o2 = F.n.slice(), o3 = F.n.slice();
+    const s1 = c[ax[0]] ? 1 : -1, s2 = c[ax[1]] ? 1 : -1;
+    o1[ax[0]] += s1; o2[ax[1]] += s2; o3[ax[0]] += s1; o3[ax[1]] += s2;
+    return [PD(o1[0], o1[1], o1[2]), PD(o2[0], o2[1], o2[2]), PD(o3[0], o3[1], o3[2])];
+  });
+}
+const E = 0.0005, UVC = [[E, TS - E], [TS - E, TS - E], [TS - E, E], [E, E]];
+const Q0 = [0, 1, 2, 0, 2, 3], Q1 = [1, 2, 3, 1, 3, 0];
+const AOL = [0.5, 0.68, 0.84, 1.0];
+class FBuf {
+  constructor(n) { this.a = new Float32Array(n); this.n = 0; }
+  push(x, y, z, u, v, l) {
+    if (this.n + 6 > this.a.length) { const b = new Float32Array(this.a.length * 2); b.set(this.a); this.a = b; }
+    const a = this.a, n = this.n; a[n] = x; a[n + 1] = y; a[n + 2] = z; a[n + 3] = u; a[n + 4] = v; a[n + 5] = l; this.n = n + 6;
+  }
+}
+const bufO = new FBuf(1 << 18), bufW = new FBuf(1 << 15);
+function aoAt(idx, o) { const s1 = OPAQUE[pad[idx + o[0]]], s2 = OPAQUE[pad[idx + o[1]]]; if (s1 && s2) return 0; return 3 - s1 - s2 - OPAQUE[pad[idx + o[2]]]; }
+const stats = {built: 0};
+function buildMesh(ch) {
+  const cx = ch.cx, cz = ch.cz, nbs = [];
+  for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) nbs.push(chunks.get(ckey(cx + dx, cz + dz)));
+  const ylim = Math.min(H - 1, ch.maxY + 1);
+  for (let dz = -1; dz <= CS; dz++) {
+    const oz = dz < 0 ? 0 : dz >= CS ? 2 : 1, lz = (dz + CS) & 15;
+    for (let dx = -1; dx <= CS; dx++) {
+      const oxi = dx < 0 ? 0 : dx >= CS ? 2 : 1, lx = (dx + CS) & 15;
+      const n = nbs[oz * 3 + oxi];
+      let pi = (dx + 1) + (dz + 1) * PW;
+      pad[pi] = BEDROCK; pi += PA;
+      if (!n) { for (let y = 0; y <= ylim; y++, pi += PA) pad[pi] = AIR; }
+      else { const d = n.data; let si = lx + lz * CS; for (let y = 0; y <= ylim; y++, pi += PA, si += LAYER) pad[pi] = d[si]; }
+    }
+  }
+  bufO.n = 0; bufW.n = 0;
+  const ox = cx * CS, oz = cz * CS;
+  for (let y = 0; y <= ch.maxY; y++) for (let z = 0; z < CS; z++) {
+    let idx = 1 + (z + 1) * PW + (y + 1) * PA;
+    for (let x = 0; x < CS; x++, idx++) {
+      const b = pad[idx];
+      if (b === AIR) continue;
+      const bd = BLOCKS[b], wx = ox + x, wz = oz + z;
+      for (let f = 0; f < 6; f++) {
+        const F = FACES[f], nb = pad[idx + F.d];
+        if (OPAQUE[nb]) continue;
+        if (b === WATER) { if (nb === WATER) continue; }
+        else if (b === GLASS) { if (nb === GLASS) continue; }
+        const tile = f === 2 ? bd.top : f === 3 ? bd.bottom : bd.side;
+        const tu = (tile & 7) * TS, tv = (tile >> 3) * TS;
+        if (b === WATER) {
+          const drop = pad[idx + PA] === WATER ? 0 : 0.125;
+          for (let k = 0; k < 6; k++) { const ci = Q0[k], c = F.c[ci], uv = UVC[ci]; bufW.push(wx + c[0], y + c[1] - (c[1] ? drop : 0), wz + c[2], tu + uv[0], tv + uv[1], F.s); }
+        } else {
+          const ao = F.ao, a0 = aoAt(idx, ao[0]), a1 = aoAt(idx, ao[1]), a2 = aoAt(idx, ao[2]), a3 = aoAt(idx, ao[3]);
+          const A = [a0, a1, a2, a3], ord = (a0 + a2 > a1 + a3) ? Q0 : Q1;
+          for (let k = 0; k < 6; k++) { const ci = ord[k], c = F.c[ci], uv = UVC[ci]; bufO.push(wx + c[0], y + c[1], wz + c[2], tu + uv[0], tv + uv[1], F.s * AOL[A[ci]]); }
+        }
+      }
+    }
+  }
+  ch.count = bufO.n / 6; ch.wcount = bufW.n / 6;
+  if (ch.count) { if (!ch.vbo) ch.vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ch.vbo); gl.bufferData(gl.ARRAY_BUFFER, bufO.a.subarray(0, bufO.n), gl.STATIC_DRAW); }
+  if (ch.wcount) { if (!ch.wvbo) ch.wvbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ch.wvbo); gl.bufferData(gl.ARRAY_BUFFER, bufW.a.subarray(0, bufW.n), gl.STATIC_DRAW); }
+  ch.dirty = false;
+  stats.built++;
+}
+function freeMesh(ch) {
+  if (ch.vbo) { gl.deleteBuffer(ch.vbo); ch.vbo = null; }
+  if (ch.wvbo) { gl.deleteBuffer(ch.wvbo); ch.wvbo = null; }
+  ch.count = ch.wcount = 0; ch.dirty = true;
+}
+const OFFS = [];
+for (let dz = -RD - 1; dz <= RD + 1; dz++) for (let dx = -RD - 1; dx <= RD + 1; dx++) OFFS.push([dx, dz, dx * dx + dz * dz]);
+OFFS.sort((a, b) => a[2] - b[2]);
+const R2 = (RD + 0.5) * (RD + 0.5);
+function updateChunks(budget) {
+  const t0 = performance.now();
+  const pcx = Math.floor(P.pos[0]) >> 4, pcz = Math.floor(P.pos[2]) >> 4;
+  for (const o of OFFS) {
+    if (!chunks.has(ckey(pcx + o[0], pcz + o[1]))) { genChunk(pcx + o[0], pcz + o[1]); if (performance.now() - t0 > budget * 0.6) break; }
+  }
+  for (const o of OFFS) {
+    if (o[2] > R2) break;
+    const ch = chunks.get(ckey(pcx + o[0], pcz + o[1]));
+    if (!ch || !ch.dirty || !neighborsReady(ch.cx, ch.cz)) continue;
+    buildMesh(ch);
+    if (performance.now() - t0 > budget) break;
+  }
+}
+function unloadFar() {
+  const pcx = Math.floor(P.pos[0]) >> 4, pcz = Math.floor(P.pos[2]) >> 4;
+  for (const [k, ch] of chunks) {
+    const d = Math.max(Math.abs(ch.cx - pcx), Math.abs(ch.cz - pcz));
+    if (d > RD + 2) { freeMesh(ch); if (d > RD + 4) chunks.delete(k); }
+  }
+}
+
+// ---------------------------------------------------------------- math
+function perspective(o, fovy, aspect, near, far) { const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far); o.fill(0); o[0] = f / aspect; o[5] = f; o[10] = (far + near) * nf; o[11] = -1; o[14] = 2 * far * near * nf; return o; }
+function lookAt(o, e, c, up) {
+  let z0 = e[0] - c[0], z1 = e[1] - c[1], z2 = e[2] - c[2], l = Math.hypot(z0, z1, z2); z0 /= l; z1 /= l; z2 /= l;
+  let x0 = up[1] * z2 - up[2] * z1, x1 = up[2] * z0 - up[0] * z2, x2 = up[0] * z1 - up[1] * z0; l = Math.hypot(x0, x1, x2) || 1; x0 /= l; x1 /= l; x2 /= l;
+  const y0 = z1 * x2 - z2 * x1, y1 = z2 * x0 - z0 * x2, y2 = z0 * x1 - z1 * x0;
+  o[0] = x0; o[1] = y0; o[2] = z0; o[3] = 0; o[4] = x1; o[5] = y1; o[6] = z1; o[7] = 0; o[8] = x2; o[9] = y2; o[10] = z2; o[11] = 0;
+  o[12] = -(x0 * e[0] + x1 * e[1] + x2 * e[2]); o[13] = -(y0 * e[0] + y1 * e[1] + y2 * e[2]); o[14] = -(z0 * e[0] + z1 * e[1] + z2 * e[2]); o[15] = 1;
+  return o;
+}
+function mul(o, a, b) { for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) { let s = 0; for (let k = 0; k < 4; k++) s += a[i + k * 4] * b[k + j * 4]; o[i + j * 4] = s; } return o; }
+const planes = new Float32Array(24);
+function extractPlanes(m) {
+  const sgn = [[0, 1], [0, -1], [1, 1], [1, -1], [2, 1], [2, -1]];
+  for (let p = 0; p < 6; p++) { const r = sgn[p][0], s = sgn[p][1]; for (let c = 0; c < 4; c++) planes[p * 4 + c] = m[3 + c * 4] + s * m[r + c * 4]; }
+}
+function boxVisible(x0, y0, z0, x1, y1, z1) {
+  for (let p = 0; p < 24; p += 4) { const a = planes[p], b = planes[p + 1], c = planes[p + 2], d = planes[p + 3];
+    if (a * (a > 0 ? x1 : x0) + b * (b > 0 ? y1 : y0) + c * (c > 0 ? z1 : z0) + d < 0) return false; }
+  return true;
+}
+
+// ---------------------------------------------------------------- player & physics
+const P = {pos: [0.5, 60, 0.5], vel: [0, 0, 0], yaw: 0, pitch: 0, onGround: false, fly: false, inWater: false, hitWall: false};
+const HW = 0.3, PH = 1.8, EYE = 1.62, GRAV = 28, JUMP = 8.6;
+function findSpawn() {
+  for (let r = 0; r < 400; r += 3) for (let a = 0; a < 12; a++) {
+    const x = Math.round(Math.cos(a * Math.PI / 6) * r), z = Math.round(Math.sin(a * Math.PI / 6) * r), h = terrainHeight(x, z);
+    if (h > SEA + 1 && h < 60) return [x + 0.5, h + 1, z + 0.5];
+  }
+  return [0.5, H - 10, 0.5];
+}
+function unstick() {
+  const x = Math.floor(P.pos[0]), z = Math.floor(P.pos[2]); let y = Math.floor(P.pos[1]);
+  while (y < H - 2 && (SOLID[getBlock(x, y, z)] || SOLID[getBlock(x, y + 1, z)])) y++;
+  if (y !== Math.floor(P.pos[1])) P.pos[1] = y;
+}
+function moveAxis(a, d) {
+  if (d === 0) return false;
+  const p = P.pos; p[a] += d;
+  const x0 = Math.floor(p[0] - HW), x1 = Math.floor(p[0] + HW - 1e-7);
+  const y0 = Math.floor(p[1]), y1 = Math.floor(p[1] + PH - 1e-7);
+  const z0 = Math.floor(p[2] - HW), z1 = Math.floor(p[2] + HW - 1e-7);
+  let hit = false, lim = d > 0 ? Infinity : -Infinity;
+  for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) {
+    if (!SOLID[getBlock(x, y, z)]) continue;
+    hit = true; const c = a === 0 ? x : a === 1 ? y : z;
+    if (d > 0) lim = Math.min(lim, c); else lim = Math.max(lim, c + 1);
+  }
+  if (hit) p[a] = d > 0 ? lim - (a === 1 ? PH : HW) - 1e-4 : lim + (a === 1 ? 0 : HW) + 1e-4;
+  return hit;
+}
+const keys = {};
+let fov = 70, sprinting = false;
+function updatePlayer(dt) {
+  const k = keys, shift = !!(k.ShiftLeft || k.ShiftRight);
+  const fw = (k.KeyW || k.ArrowUp ? 1 : 0) - (k.KeyS || k.ArrowDown ? 1 : 0);
+  const st = (k.KeyD || k.ArrowRight ? 1 : 0) - (k.KeyA || k.ArrowLeft ? 1 : 0);
+  const sy = Math.sin(P.yaw), cy = Math.cos(P.yaw);
+  let mx = -sy * fw + cy * st, mz = -cy * fw - sy * st;
+  const len = Math.hypot(mx, mz); if (len > 0) { mx /= len; mz /= len; }
+  const fx = Math.floor(P.pos[0]), fz = Math.floor(P.pos[2]);
+  P.inWater = getBlock(fx, Math.floor(P.pos[1] + 0.3), fz) === WATER || getBlock(fx, Math.floor(P.pos[1] + 1.0), fz) === WATER;
+  sprinting = !P.fly && shift && fw > 0;
+  let speed = P.fly ? 11 : sprinting ? 5.6 : 4.3;
+  if (P.inWater && !P.fly) speed *= 0.55;
+  const accel = P.fly ? 10 : P.onGround ? 16 : P.inWater ? 6 : 4, t = Math.min(1, accel * dt);
+  P.vel[0] += (mx * speed - P.vel[0]) * t;
+  P.vel[2] += (mz * speed - P.vel[2]) * t;
+  if (P.fly) { const vt = ((k.Space ? 1 : 0) - (shift ? 1 : 0)) * 9; P.vel[1] += (vt - P.vel[1]) * Math.min(1, 10 * dt); }
+  else if (P.inWater) {
+    P.vel[1] -= 12 * dt; if (k.Space) P.vel[1] += 26 * dt;
+    P.vel[1] = Math.max(-3, Math.min(3.6, P.vel[1]));
+    if (k.Space && P.hitWall) P.vel[1] = 6.5;  // climb out onto the shore
+  } else {
+    P.vel[1] -= GRAV * dt;
+    if (k.Space && P.onGround) P.vel[1] = JUMP;
+    P.vel[1] = Math.max(P.vel[1], -55);
+  }
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(P.vel[0]), Math.abs(P.vel[1]), Math.abs(P.vel[2])) * dt / 0.35));
+  const sdt = dt / steps;
+  P.onGround = false; P.hitWall = false;
+  for (let i = 0; i < steps; i++) {
+    if (moveAxis(1, P.vel[1] * sdt)) { if (P.vel[1] < 0) P.onGround = true; P.vel[1] = 0; }
+    if (moveAxis(0, P.vel[0] * sdt)) { P.vel[0] = 0; P.hitWall = true; }
+    if (moveAxis(2, P.vel[2] * sdt)) { P.vel[2] = 0; P.hitWall = true; }
+  }
+  fov += ((sprinting && len > 0 ? 80 : 70) - fov) * Math.min(1, dt * 8);
+}
+function raycast(o, d, maxD) {
+  let x = Math.floor(o[0]), y = Math.floor(o[1]), z = Math.floor(o[2]);
+  const sx = d[0] > 0 ? 1 : -1, sy = d[1] > 0 ? 1 : -1, sz = d[2] > 0 ? 1 : -1;
+  const tdx = d[0] ? Math.abs(1 / d[0]) : Infinity, tdy = d[1] ? Math.abs(1 / d[1]) : Infinity, tdz = d[2] ? Math.abs(1 / d[2]) : Infinity;
+  let tx = d[0] ? (d[0] > 0 ? x + 1 - o[0] : o[0] - x) * tdx : Infinity;
+  let ty = d[1] ? (d[1] > 0 ? y + 1 - o[1] : o[1] - y) * tdy : Infinity;
+  let tz = d[2] ? (d[2] > 0 ? z + 1 - o[2] : o[2] - z) * tdz : Infinity;
+  let nx = 0, ny = 0, nz = 0, t = 0;
+  while (t <= maxD) {
+    const b = getBlock(x, y, z);
+    if (b !== AIR && b !== WATER) return {x, y, z, nx, ny, nz, b};
+    if (tx < ty && tx < tz) { x += sx; t = tx; tx += tdx; nx = -sx; ny = 0; nz = 0; }
+    else if (ty < tz) { y += sy; t = ty; ty += tdy; nx = 0; ny = -sy; nz = 0; }
+    else { z += sz; t = tz; tz += tdz; nx = 0; ny = 0; nz = -sz; }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- hotbar & HUD
+const HOT = (Array.isArray(save.hot) && save.hot.length === 9) ? save.hot.slice() : [GRASS, DIRT, STONE, COBBLE, PLANKS, LOG, GLASS, BRICK, SAND];
+let slot = (save.slot >= 0 && save.slot < 9) ? save.slot : 0;
+function makeIcon(b) {
+  const c = document.createElement('canvas'); c.width = c.height = 48;
+  const g = c.getContext('2d'); g.imageSmoothingEnabled = false;
+  const bd = BLOCKS[b];
+  const face = (tile, dark) => {
+    const t = document.createElement('canvas'); t.width = t.height = 16;
+    const tg = t.getContext('2d'); tg.drawImage(atlas, (tile & 7) * 16, (tile >> 3) * 16, 16, 16, 0, 0, 16, 16);
+    if (dark) { tg.globalCompositeOperation = 'source-atop'; tg.fillStyle = 'rgba(0,0,0,' + dark + ')'; tg.fillRect(0, 0, 16, 16); }
+    return t;
+  };
+  const s = 20 / 16, hh = 10 / 16;
+  g.setTransform(s, hh, 0, s, 4, 14); g.drawImage(face(bd.side, 0.22), 0, 0);
+  g.setTransform(s, -hh, 0, s, 24, 24); g.drawImage(face(bd.side, 0.42), 0, 0);
+  g.setTransform(s, hh, -s, hh, 24, 4); g.drawImage(face(bd.top, 0), 0, 0);
+  return c;
+}
+function drawHotbar() {
+  hotbarEl.innerHTML = '';
+  HOT.forEach((b, i) => {
+    const d = document.createElement('div'); d.className = 'slot' + (i === slot ? ' sel' : '');
+    const sp = document.createElement('span'); sp.textContent = i + 1;
+    d.appendChild(makeIcon(b)); d.appendChild(sp); hotbarEl.appendChild(d);
+  });
+}
+function selectSlot(i) { slot = i; [...hotbarEl.children].forEach((c, j) => c.classList.toggle('sel', j === i)); toast(BLOCKS[HOT[i]].name); saveDirty = true; }
+let toastTimer = 0;
+function toast(t, ms) { toastEl.textContent = t; toastEl.style.opacity = 1; clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.style.opacity = 0, ms || 1500); }
+
+// ---------------------------------------------------------------- block actions
+let target = null;
+function intersectsPlayer(x, y, z) { const p = P.pos; return x < p[0] + HW && x + 1 > p[0] - HW && y < p[1] + PH && y + 1 > p[1] && z < p[2] + HW && z + 1 > p[2] - HW; }
+function breakBlock() { if (!target || target.b === BEDROCK) return; setBlock(target.x, target.y, target.z, AIR); updateTarget(); }
+function placeBlock() {
+  if (!target) return;
+  const x = target.x + target.nx, y = target.y + target.ny, z = target.z + target.nz;
+  if (y < 0 || y >= H) return;
+  const cur = getBlock(x, y, z); if (cur !== AIR && cur !== WATER) return;
+  const b = HOT[slot]; if (SOLID[b] && intersectsPlayer(x, y, z)) return;
+  setBlock(x, y, z, b); updateTarget();
+}
+function pickBlock() {
+  if (!target || target.b === BEDROCK) return;
+  const i = HOT.indexOf(target.b);
+  if (i >= 0) selectSlot(i); else { HOT[slot] = target.b; save.hot = HOT; drawHotbar(); selectSlot(slot); }
+}
+const eye = [0, 0, 0], fwd = [0, 0, -1];
+function updateCamera() {
+  eye[0] = P.pos[0]; eye[1] = P.pos[1] + EYE; eye[2] = P.pos[2];
+  const cp = Math.cos(P.pitch);
+  fwd[0] = -Math.sin(P.yaw) * cp; fwd[1] = Math.sin(P.pitch); fwd[2] = -Math.cos(P.yaw) * cp;
+}
+function updateTarget() { updateCamera(); target = raycast(eye, fwd, 6); }
+
+// ---------------------------------------------------------------- input
+let playing = false, locked = false, lockWorked = false, dragMode = false, ready = false, dragging = false, dragDist = 0, debugOn = true;
+const held = {0: false, 2: false}; let holdT = 0;
+const SENS = 0.0022;
+function look(dx, dy, s) { if (Math.abs(dx) > 400 || Math.abs(dy) > 400) return; P.yaw -= dx * s; P.pitch = Math.max(-1.55, Math.min(1.55, P.pitch - dy * s)); }
+function requestLock() {
+  if (!canvas.requestPointerLock) { enableDrag(); return; }
+  try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(onLockError); } catch (e) { onLockError(); }
+}
+function onLockError() { if (!playing) return; if (lockWorked) pause('Mouse lock was refused. Wait a second and click Resume.'); else enableDrag(); }
+function enableDrag() { if (dragMode) return; dragMode = true; toast('Mouse lock unavailable here: drag to look, click to break, right-click to place', 4500); }
+function startPlay() { overlay.style.display = 'none'; playing = true; msgEl.textContent = ''; canvas.focus(); if (!dragMode) requestLock(); }
+function pause(text) {
+  playing = false; for (const k in keys) keys[k] = false; held[0] = held[2] = false; dragging = false;
+  overlay.style.display = 'flex'; playBtn.textContent = 'Resume'; msgEl.textContent = text || ''; persist(true);
+}
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === canvas;
+  if (locked) { lockWorked = true; dragMode = false; }
+  else if (playing && !dragMode) pause();
+});
+document.addEventListener('pointerlockerror', onLockError);
+playBtn.addEventListener('click', () => { if (ready) startPlay(); });
+let nwArm = 0;
+$('newWorld').addEventListener('click', () => {
+  const btn = $('newWorld');
+  if (Date.now() - nwArm < 3000) { try { if (store) store.removeItem(SAVE_KEY); } catch (e) {} skipSave = true; location.reload(); return; }
+  nwArm = Date.now(); btn.textContent = 'Click again to confirm (this world will be lost)';
+  setTimeout(() => { btn.textContent = 'New world'; }, 3000);
+});
+addEventListener('keydown', e => {
+  if (e.code === 'F3') { e.preventDefault(); debugOn = !debugOn; debugEl.style.display = debugOn ? 'block' : 'none'; return; }
+  if (!playing) return;
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  if (e.code.startsWith('Digit')) { const n = +e.code.slice(5); if (n >= 1 && n <= 9) selectSlot(n - 1); }
+  if (e.code === 'KeyF' && !e.repeat) { P.fly = !P.fly; P.vel[1] = 0; toast(P.fly ? 'Flying: ON' : 'Flying: OFF'); }
+  if (e.code === 'Escape' && dragMode) pause();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; held[0] = held[2] = false; });
+function doAction(btn) {
+  if (btn === 0) { breakBlock(); held[0] = true; holdT = 0.3; }
+  else if (btn === 2) { placeBlock(); held[2] = true; holdT = 0.3; }
+  else if (btn === 1) pickBlock();
+}
+canvas.addEventListener('mousedown', e => {
+  if (!playing) return;
+  e.preventDefault(); canvas.focus();
+  if (!locked && !dragMode) { requestLock(); return; }
+  if (dragMode && e.button === 0) { dragging = true; dragDist = 0; return; }
+  doAction(e.button);
+});
+addEventListener('mouseup', e => {
+  if (e.button === 0) { if (dragMode && dragging) { dragging = false; if (dragDist < 6 && playing) breakBlock(); } held[0] = false; }
+  if (e.button === 2) held[2] = false;
+});
+addEventListener('mousemove', e => {
+  if (!playing) return;
+  if (locked) look(e.movementX || 0, e.movementY || 0, SENS);
+  else if (dragMode && dragging) { const dx = e.movementX || 0, dy = e.movementY || 0; dragDist += Math.abs(dx) + Math.abs(dy); look(dx, dy, SENS * 2); }
+});
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('wheel', e => { if (!playing) return; e.preventDefault(); selectSlot((slot + (e.deltaY > 0 ? 1 : -1) + 9) % 9); }, {passive: false});
+
+// ---------------------------------------------------------------- persistence
+function persist(force) {
+  if (!store || skipSave || (!saveDirty && !force)) return;
+  save.player = {x: P.pos[0], y: P.pos[1], z: P.pos[2], yaw: P.yaw, pitch: P.pitch, fly: P.fly};
+  save.slot = slot; save.hot = HOT;
+  try { store.setItem(SAVE_KEY, JSON.stringify(save)); saveDirty = false; } catch (e) {}
+}
+addEventListener('beforeunload', () => persist(true));
+document.addEventListener('visibilitychange', () => { if (document.hidden) persist(true); });
+
+// ---------------------------------------------------------------- rendering
+const proj = new Float32Array(16), view = new Float32Array(16), mvp = new Float32Array(16);
+const SKY = [0.58, 0.77, 0.99], WATER_FOG = [0.07, 0.2, 0.5];
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  canvas.width = Math.max(1, Math.floor(innerWidth * dpr)); canvas.height = Math.max(1, Math.floor(innerHeight * dpr));
+}
+addEventListener('resize', resize);
+function drawBuf(buf, count) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 12);
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 20);
+  gl.drawArrays(gl.TRIANGLES, 0, count);
+}
+function render() {
+  const w = canvas.width, h = canvas.height; gl.viewport(0, 0, w, h);
+  const under = getBlock(Math.floor(eye[0]), Math.floor(eye[1]), Math.floor(eye[2])) === WATER;
+  tintEl.style.display = under ? 'block' : 'none';
+  const fc = under ? WATER_FOG : SKY;
+  gl.clearColor(fc[0], fc[1], fc[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  perspective(proj, fov * Math.PI / 180, w / h, 0.05, 1000);
+  lookAt(view, eye, [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]], [0, 1, 0]);
+  mul(mvp, proj, view); extractPlanes(mvp);
+  gl.useProgram(MAIN.p);
+  gl.uniformMatrix4fv(MAIN.u.uMVP, false, mvp);
+  gl.uniform3fv(MAIN.u.uCam, eye);
+  gl.uniform3fv(MAIN.u.uFogColor, fc);
+  gl.uniform2f(MAIN.u.uFog, under ? 0.5 : RD * CS * 0.5, under ? 20 : RD * CS * 0.92);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(MAIN.u.uTex, 0);
+  gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1); gl.enableVertexAttribArray(2);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
+  gl.disable(gl.BLEND); gl.depthMask(true);
+  gl.uniform1f(MAIN.u.uMode, 0);
+  const vis = []; let tris = 0;
+  for (const ch of chunks.values()) {
+    if (!ch.count && !ch.wcount) continue;
+    const x0 = ch.cx * CS, z0 = ch.cz * CS;
+    if (!boxVisible(x0, 0, z0, x0 + CS, ch.maxY + 1, z0 + CS)) continue;
+    vis.push(ch);
+    if (ch.count) { drawBuf(ch.vbo, ch.count); tris += ch.count / 3; }
+  }
+  const ws = vis.filter(c => c.wcount);
+  const dist = c => (c.cx * CS + 8 - eye[0]) ** 2 + (c.cz * CS + 8 - eye[2]) ** 2;
+  ws.sort((a, b) => dist(b) - dist(a));
+  gl.disable(gl.CULL_FACE); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.uniform1f(MAIN.u.uMode, 1);
+  for (const ch of ws) { drawBuf(ch.wvbo, ch.wcount); tris += ch.wcount / 3; }
+  gl.depthMask(true);
+  if (target && playing) {
+    gl.useProgram(LINE.p);
+    gl.disableVertexAttribArray(1); gl.disableVertexAttribArray(2);
+    gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
+    gl.uniformMatrix4fv(LINE.u.uMVP, false, mvp); gl.uniform3f(LINE.u.uOff, target.x, target.y, target.z);
+    gl.uniform4f(LINE.u.uColor, 0, 0, 0, 0.7);
+    gl.drawArrays(gl.LINES, 0, 24);
+  }
+  gl.disable(gl.BLEND);
+  stats.vis = vis.length; stats.tris = tris;
+}
+
+// ---------------------------------------------------------------- main loop
+let last = performance.now(), fpsAcc = 0, fpsN = 0, fps = 0, frameNo = 0, lastSave = performance.now();
+const DIRS = ['North (-Z)', 'West (-X)', 'South (+Z)', 'East (+X)'];
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = (now - last) / 1000; last = now; if (!(dt > 0)) dt = 0; if (dt > 0.1) dt = 0.1;
+  fpsAcc += dt; fpsN++; if (fpsAcc >= 0.5) { fps = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; }
+  if (playing) {
+    const n = dt > 0.05 ? 2 : 1;
+    for (let i = 0; i < n; i++) updatePlayer(dt / n);
+    if (held[0] || held[2]) { holdT -= dt; if (holdT <= 0) { if (held[0] && !dragMode) breakBlock(); else if (held[2]) placeBlock(); holdT = 0.22; } }
+  }
+  updateChunks(playing ? 8 : 24);
+  if (++frameNo % 60 === 0) unloadFar();
+  updateTarget();
+  render();
+  if (debugOn && frameNo % 6 === 0) {
+    const yi = ((Math.round(P.yaw / (Math.PI / 2)) % 4) + 4) % 4;
+    let meshed = 0; for (const c of chunks.values()) if (!c.dirty) meshed++;
+    debugEl.textContent =
+      'VoxelCraft  ' + fps + ' fps\n' +
+      'XYZ: ' + P.pos[0].toFixed(1) + ' / ' + P.pos[1].toFixed(1) + ' / ' + P.pos[2].toFixed(1) + '\n' +
+      'Facing: ' + DIRS[yi] + '   Mode: ' + (P.fly ? 'Flying' : P.inWater ? 'Swimming' : 'Walking') + '\n' +
+      'Chunks: ' + meshed + ' meshed, ' + stats.vis + ' visible, ' + chunks.size + ' loaded\n' +
+      'Triangles: ' + (stats.tris | 0) + '   Seed: ' + SEED +
+      (target ? '\nLooking at: ' + BLOCKS[target.b].name + ' (' + target.x + ', ' + target.y + ', ' + target.z + ')' : '');
+  }
+  if (now - lastSave > 3000) { persist(false); lastSave = now; }
+}
+
+function init() {
+  resize();
+  if (save.player && isFinite(save.player.x)) {
+    P.pos = [save.player.x, save.player.y, save.player.z];
+    P.yaw = save.player.yaw || 0; P.pitch = save.player.pitch || 0; P.fly = !!save.player.fly;
+  } else { P.pos = findSpawn(); P.yaw = 0.7; P.pitch = -0.12; }
+  const pcx = Math.floor(P.pos[0]) >> 4, pcz = Math.floor(P.pos[2]) >> 4;
+  for (const o of OFFS) if (!chunks.has(ckey(pcx + o[0], pcz + o[1]))) genChunk(pcx + o[0], pcz + o[1]);
+  unstick();
+  for (const o of OFFS) { if (o[2] > 8) break; const ch = chunks.get(ckey(pcx + o[0], pcz + o[1])); if (ch.dirty) buildMesh(ch); }
+  drawHotbar();
+  updateTarget();
+  ready = true; playBtn.disabled = false; playBtn.textContent = save.player ? 'Continue world' : 'Play';
+  requestAnimationFrame(t => { last = t; frame(t); });
+}
+// small hook for tests / tinkering in the console
+window.voxelcraft = {player: P, getBlock, setBlock, stats, chunks, get target() { return target; }, blocks: BLOCKS};
+setTimeout(() => {
+  try { init(); }
+  catch (err) { console.error(err); playBtn.textContent = 'Something went wrong'; msgEl.textContent = String(err && err.message || err); }
+}, 30);
+})();
+</script>
+</body>
+</html>
